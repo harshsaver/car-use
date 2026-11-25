@@ -96,6 +96,7 @@ Standard OBD has no reading for steering angle, the brake pedal or the indicator
 car-use can-check                                    # open, partial or hidden? sends nothing to the car
 car-use can-check --find steering,brake,indicator    # car parked, engine running: which messages move
 car-use can-check --sim open-bus --find all          # try it on a virtual car
+car-use can-check --sim hyundai-bus --find all       # a virtual car with a real Hyundai / Kia layout
 ```
 
 What's known about which makes leave the port open, and how to share what you find: [docs/port-check.md](docs/port-check.md).
@@ -105,9 +106,42 @@ What's known about which makes leave the port open, and how to share what you fi
 ```bash
 car-use record --label car-3                         # speed, rpm, throttle, load... to CSV
 car-use record --can-ids 025,1A0 --minutes 45        # the CAN messages can-check found
+car-use record --decode hyundai_can_generated        # steering angle, brake, speed... in real units
 ```
 
 Every row has a UTC timestamp, so it lines up with a dashcam. The folder keeps the WMI and model year, never the full VIN. Rates, file formats and syncing with a camera: [docs/recording.md](docs/recording.md).
+
+### CAN maps from opendbc
+
+car-use bundles 20 DBC maps from comma's [opendbc](https://github.com/commaai/opendbc) (MIT): Hyundai / Kia, Toyota, Honda, the VW group, MG, BYD, Tesla, Nissan, Mazda, GM and Subaru. When one fits, `can-check` says so (`layout: looks like Hyundai / Kia`) and names each signal it finds, and `record --decode` writes steering angle, brake, speed and indicators in real units. `car-use dbc list` shows them all. Indian-market models such as Maruti Suzuki, Tata and Mahindra have no published map yet; Port reports are how we build them.
+
+### Trucks and machines (J1939)
+
+Trucks, cranes, diggers, tractors and generators talk SAE J1939. car-use listens and decodes the standard values (engine speed, coolant, oil pressure, engine hours, fuel, speed, battery, ambient temperature) and active fault codes (DM1), including multi-packet ones:
+
+```bash
+car-use can-check --sim crane-j1939                  # a virtual truck-mounted crane
+car-use can-check --j1939                            # a real machine, 250 kbit/s
+car-use record --j1939 --decode j1939 --minutes 30   # signals.csv and faults.csv
+```
+
+So far this has only been tested against the simulator, not on real heavy equipment. Details: [docs/j1939.md](docs/j1939.md).
+
+### Signed recordings
+
+`car-use record --sign` hash-chains the files as they're written and signs a manifest with this computer's Ed25519 key. Later, `car-use verify FOLDER` says whether it's intact, or which file and chunk changed. The key is a file on this computer, not a secure element. Needs `pip install 'car-use[sign]'`. Details: [docs/signed-recordings.md](docs/signed-recordings.md).
+
+### Motion control (off by default)
+
+car-use can also steer, accelerate and brake supported cars through opendbc and a [comma panda](https://github.com/commaai/panda). It is off for every car until you turn it on yourself:
+
+```bash
+car-use control demo --sim      # practise on a virtual car first
+car-use control check           # what's installed, which cars have it on
+car-use control enable          # at your own terminal: confirm the car, type the acknowledgement
+```
+
+Commands only reach the car while you have its own cruise control engaged. Braking, pressing the gas or turning the wheel stops them at once, and the panda's firmware caps steering torque. You are the driver the whole time, and you're responsible for where you use it. It needs Python 3.12 and `pip install "pandacan @ git+https://github.com/commaai/panda"`. More in [docs/control.md](docs/control.md).
 
 ## No car? Use a virtual one.
 
@@ -141,6 +175,8 @@ PY
 | `healthy-ev` | Illustrative EV profile, not a real model. Almost no engine data, and nothing is wrong. | Tricky |
 | `two-ecu` | Engine and transmission both answer. Codes stay with the ECU that sent them. | Medium |
 | `open-bus` | The OBD port carries the car's own CAN traffic. Find steering, brake and indicator with `can-check --find`. | Medium |
+| `hyundai-bus` | Same idea, laid out exactly like opendbc's Hyundai / Kia map, so `can-check` names the layout and `record --decode` reads real units. | Medium |
+| `crane-j1939` | Illustrative truck-mounted crane on J1939. Coolant high and oil pressure low, with two active faults sent as a multi-packet DM1. | Medium |
 
 Each virtual car can also pretend to be a different adapter: a genuine ELM327, a cheap clone, or an OBDLink. Run one as a Wi-Fi adapter with `car-use sim p0171 --port 35000` and point any OBD app at it. You can write your own in `~/.car-use/scenarios/`.
 
@@ -186,7 +222,7 @@ Readings use standard [COVESA VSS](https://covesa.github.io/vehicle_signal_speci
 | **Adapters** | Wi-Fi and USB ELM327 (clones too), OBDLink | Bluetooth adapters, CAN adapters (CANable, PCAN, comma panda) |
 | **Cars** | OBD-II cars, petrol and diesel, CAN and older protocols. Listening to the CAN bus on the OBD port | Maker-specific data packs, EV battery data, Tesla, Smartcar |
 | **Motorsport** | Any car with an OBD port. TunerStudio .ini files and engine logs (.msl, CSV) | Live data from Speeduino, rusEFI and MegaSquirt ECUs, a virtual copy of your ECU to test changes on, lap coaching |
-| **More than cars** | | Cranes, diggers, generators and trucks (J1939), GPS trackers, makers' fleet systems |
+| **More than cars** | J1939 trucks and machines: standard values and fault codes, listening only (simulator-tested) | Real-machine testing, CANopen and ISOBUS, GPS trackers, makers' fleet systems |
 | **Agents** | Claude Code, Codex, any agent with a shell | MCP server, OpenClaw and Hermes plugins, [car to car](https://agentintercom.org) |
 
 Most "ELM327" adapters sold online are cheap clones that pretend to be a newer version. car-use is built for them, and `car-use dongle-doctor` tells you what you really bought:
@@ -222,12 +258,14 @@ First results: Claude Haiku 5.5 passed 12/12 with car-use and 11/12 without it, 
 
 ## Safe by default
 
-car-use can only read your car unless you allow more. It can never touch the brakes, steering or anything risky.
+car-use can only read your car unless you allow more. Steering, gas and brakes stay off unless you turn on motion control yourself and type an acknowledgement.
 
 - **Read-only to start.** It can look at your car's data but can't change anything. Coding, flashing and controlling parts are always refused.
 - **You stay in control.** Nothing changes unless you switch it on yourself, at your own computer, and say yes each time. Your agent can't do that for you.
+- **Motion control is opt-in, per car.** Only through a comma panda and opendbc's safety limits, only while you have cruise control engaged, and any touch of the brake, gas or wheel stops it.
+- **Listening sends nothing.** Sessions on trucks and machines (J1939) are listen-only by default, and car sessions are with `--listen-only`: car-use then refuses every command that could transmit. On today's adapters that is car-use's software, helped by the adapter's silent monitoring, not a hardware guarantee. [What enforces it](docs/port-check.md#listen-only-mode).
 - **Everything is logged.** Every action goes into a log that can't be secretly edited. Check it with `car-use audit --verify`.
-- **Never allowed.** Turning off emissions systems, changing the odometer, messing with keys, or driving the car.
+- **Never allowed.** Turning off emissions systems, changing the odometer or messing with keys.
 
 ## Roadmap
 
@@ -248,3 +286,5 @@ uv sync && uv run pytest
 ## License
 
 MIT © [October](https://github.com/october-dev) · [car-use.dev](https://car-use.dev)
+
+The DBC files in `src/car_use/can/dbcs/` come from comma.ai's [opendbc](https://github.com/commaai/opendbc), MIT licensed (see `LICENSE.opendbc` there). Motion control uses opendbc and [panda](https://github.com/commaai/panda) when you install them.

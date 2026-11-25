@@ -29,10 +29,17 @@ Commands:
   car-use ecu ini FILE             summarise a TunerStudio .ini (tables, live channels)
   car-use ecu log FILE             summarise an .msl / .csv engine log
   car-use inspect [--sim S] [--expect-vin VIN] [--html FILE] [--md FILE]   used-car scan
-  car-use can-check [--find steering,brake,indicator] [--report] [--model TEXT]
+  car-use can-check [--find steering,brake,indicator] [--report] [--j1939] [--no-listen-only]
                                    does the OBD port carry the car's own CAN traffic?
-  car-use record [--pids a,b] [--can] [--can-ids 025,1A0] [--seconds N] [--out DIR]
+  car-use record [--pids a,b] [--can] [--can-ids 025,1A0] [--decode DBC|j1939] [--seconds N] [--out DIR]
                                    log OBD readings and CAN frames to CSV for a drive
+  car-use record ... --sign [--asset ID]   hash-chain and sign the recording (car-use[sign])
+  car-use verify FOLDER [--key HEX]  intact or tampered, and which file or chunk
+  car-use key                      this computer's signing key (public part)
+  car-use dbc list|show NAME|decode FOLDER --dbc NAME
+                                   CAN maps bundled from opendbc; decode a recording
+  car-use control check|enable|disable|demo --sim
+                                   steering/gas/brake via opendbc + comma panda (off; T4)
   car-use mcp [--sim S]           local MCP server on stdin/stdout
   car-use --version
 """
@@ -63,9 +70,9 @@ def _jsonable(obj):
     return str(obj)
 
 
-def run_script(code: str, device: str | None) -> int:
+def run_script(code: str, device: str | None, listen_only: bool = False) -> int:
     from . import helpers
-    helpers._configure(device)
+    helpers._configure(device, listen_only=listen_only)
     ns = {"__name__": "__car_use__", "json": json}
     import math, time   # noqa: E401  (convenience for scripts)
     ns.update(math=math, time=time)
@@ -218,6 +225,129 @@ def cmd_policy(args) -> int:
     return 0
 
 
+def cmd_dbc(args) -> int:
+    from .can import library as L
+    if args.action == "list":
+        rows = [{"dbc": n, "car": L.LABELS.get(n, ""), "decodes": list(L.SIGNALS.get(n, {}))}
+                for n in L.names()]
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                print(f"{r['dbc']:<46} {r['car']}")
+            print(f"{'j1939':<46} trucks, buses and machines: standard SAE J1939 parameters")
+            print("\nCar maps from opendbc (github.com/commaai/opendbc, MIT). "
+                  "car-use can-check says which one fits a car.")
+        return 0
+    if not args.target:
+        print("Name a DBC (show) or a recording folder (decode).", file=sys.stderr)
+        return 2
+    if args.action == "show":
+        try:
+            d = L.load(args.target)
+        except KeyError as e:
+            print(e.args[0], file=sys.stderr)
+            return 1
+        info = {"dbc": d.name, "car": L.LABELS.get(d.name, ""), "messages": len(d.messages),
+                "decodes": {c: (v if isinstance(v, str) else v["sig"])
+                            for c, v in L.SIGNALS.get(d.name, {}).items()}}
+        if args.json:
+            info["all"] = {m.hex_id: {"name": m.name, "size": m.size, "signals": list(m.signals)}
+                           for m in d.messages.values()}
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"{d.name}: {info['car']}, {info['messages']} messages")
+            for c, where in info["decodes"].items():
+                msg = d.messages[where.split(".")[0]]
+                print(f"  {c:<20} {where:<40} id {msg.hex_id}")
+        return 0
+    from .record import RecordError, decode_folder
+    if not args.dbc:
+        print("Which map? Add --dbc NAME (car-use dbc list).", file=sys.stderr)
+        return 2
+    try:
+        out = decode_folder(args.target, args.dbc)
+    except RecordError as e:
+        print(f"decode: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_control(args) -> int:
+    from .kernel import policy
+    if args.action == "check":
+        return _control_check()
+    if args.action in ("enable", "disable"):
+        vin = args.vin
+        if not vin:
+            from .connect import open_vehicle
+            try:
+                v = open_vehicle(_device(args))
+            except Exception as e:
+                print(f"Couldn't read the VIN ({e}). Pass --vin.", file=sys.stderr)
+                return 1
+            vin = v.vin
+            v.elm.close()
+            if getattr(v, "_emulator", None):
+                v._emulator.stop()
+        if not vin:
+            print("Could not read the VIN; pass --vin.", file=sys.stderr)
+            return 1
+        print(policy.set_tier(vin, "T4", args.action == "enable"))
+        return 0
+    if not getattr(args, "sim", None):
+        print("The demo only runs on the simulator: car-use control demo --sim", file=sys.stderr)
+        return 2
+    return _control_demo()
+
+
+def _control_check() -> int:
+    from .kernel import policy
+    from .control.session import DEFAULT_MAX_KPH
+    from .config import get
+    ok = sys.version_info[:2] == (3, 12)
+    print(f"python {sys.version_info.major}.{sys.version_info.minor}: "
+          + ("ok" if ok else "motion control needs 3.12 (comma's packages)"))
+    try:
+        import panda  # noqa: F401
+        import opendbc  # noqa: F401
+        print("panda + opendbc: installed")
+    except ImportError:
+        from .control.panda import INSTALL
+        print(f"panda + opendbc: not installed. {INSTALL}")
+    cars = [vin for vin, c in policy.load_policy().get("vehicles", {}).items() if "T4" in c.get("tiers", [])]
+    print("T4 (motion control) enabled for: " + (", ".join(f"VIN ...{v[-6:]}" for v in cars) or "no car"))
+    print(f"gas allowed below: {get('control_max_kph', DEFAULT_MAX_KPH)} km/h (car-use config set control_max_kph N)")
+    print("practice: car-use control demo --sim")
+    return 0
+
+
+def _control_demo() -> int:
+    import time as _t
+    from .control import open_session
+    with open_session("sim") as c:
+        sim = c.runner
+        _stderr("virtual car at 30 km/h, cruise engaged by the simulated driver")
+        c.arm()
+        for label, torque, secs in [("steer left", 0.35, 1.0), ("back to centre", -0.35, 1.0),
+                                    ("steer right", -0.35, 1.0), ("back to centre", 0.35, 1.0)]:
+            c.hold(secs, torque=torque)
+            print(f"{label:<16} {sim.pose()}")
+        c.hold(1.5, torque=0.0, accel=1.0)
+        print(f"{'gentle gas':<16} {sim.pose()}")
+        sim.driver(brake=True)
+        _t.sleep(0.1)
+        st = c.status()
+        print(f"{'driver brakes':<16} armed={st.armed} reason={st.reason!r}")
+        try:
+            c.steer(torque=0.5)
+            _t.sleep(0.1)
+        finally:
+            print(f"{'agent tries':<16} engaged={c.status().engaged}: commands no longer reach the car")
+    return 0
+
+
 def cmd_inspect(args) -> int:
     from .connect import open_vehicle, NoDevice
     from .inspection_report import build, render_html, render_markdown
@@ -259,6 +389,12 @@ def _stderr(text: str) -> None:
     print(f"[car-use] {text}", file=sys.stderr, flush=True)
 
 
+def _protocol(args) -> str | None:
+    if getattr(args, "j1939", False):
+        return "A"
+    return getattr(args, "protocol", None)
+
+
 def _positive(value, name: str) -> bool:
     import math
     if value is not None and (not math.isfinite(value) or value <= 0):
@@ -284,14 +420,20 @@ def cmd_can_check(args) -> int:
     for value, name in ((args.seconds, "--seconds"), (args.action_seconds, "--action-seconds")):
         if not _positive(value, name):
             return 2
+    from .kernel.policy import Kernel
+    listen_only = args.listen_only     # None: the policy default for the protocol
     try:
-        v = open_vehicle(_device(args))
+        v = open_vehicle(_device(args), protocol=_protocol(args), listen_only=listen_only)
     except NoDevice as e:
         print(f"no device: {e}", file=sys.stderr)
         return 1
+    except ValueError as e:
+        print(f"can-check: {e}", file=sys.stderr)
+        return 2
     except (TransportError, ElmError, OSError) as e:
         print(f"cannot connect: {e}", file=sys.stderr)
         return 1
+    Kernel().session("can-check", v)
     emu = getattr(v, "_emulator", None)
     act = emu.car.act if emu is not None else None
     if find:
@@ -339,24 +481,38 @@ def cmd_record(args) -> int:
         return 2
     pids = [x.strip() for x in args.pids.split(",") if x.strip()] if args.pids else None
     can_ids = [x.strip() for x in args.can_ids.split(",") if x.strip()] if args.can_ids else None
+    from .kernel.policy import Kernel
+    if args.listen_only and pids:
+        print("record: --pids sends OBD requests, which --listen-only refuses. Choose one.",
+              file=sys.stderr)
+        return 2
+    # Without OBD readings the policy default applies (listen-only on J1939);
+    # OBD readings (--pids) have to send requests.
+    listen_only = (False if pids else None) if args.listen_only is None else args.listen_only
     try:
-        v = open_vehicle(_device(args))
+        v = open_vehicle(_device(args), protocol=_protocol(args), listen_only=listen_only)
     except NoDevice as e:
         print(f"no device: {e}", file=sys.stderr)
         return 1
+    except ValueError as e:
+        print(f"record: {e}", file=sys.stderr)
+        return 2
     except (TransportError, ElmError, OSError) as e:
         print(f"cannot connect: {e}", file=sys.stderr)
         return 1
+    Kernel().session("record", v)
     try:
         rec = Recorder(v, out_dir=args.out, pids=pids, can=args.can, can_ids=can_ids,
-                       label=args.label or "", say=_stderr)
+                       label=args.label or "", say=_stderr, decode=args.decode,
+                       sign=args.sign, asset_id=args.asset)
         what = []
         if rec.pids:
             what.append("OBD " + ",".join(rec.pids))
         if rec.can:
             what.append("CAN " + (",".join(rec.can_ids) if rec.can_ids else "all ids"))
         until = f"for {seconds:g} s" if seconds else "until Ctrl-C or the ignition goes off"
-        _stderr(f"recording {' + '.join(what)} {until} into {rec.out}")
+        mode = ", listen-only" if rec.listen_only else ""
+        _stderr(f"recording {' + '.join(what)} {until}{mode} into {rec.out}")
         meta = rec.run(seconds=seconds)
     except (RecordError, ValueError) as e:
         print(f"record: {e}", file=sys.stderr)
@@ -369,8 +525,39 @@ def cmd_record(args) -> int:
         if getattr(v, "_emulator", None):
             v._emulator.stop()
     print(json.dumps({"folder": meta["folder"], "ended": meta["ended"],
-                      "error": meta.get("error"), "summary": meta["summary"]}, indent=2))
+                      "error": meta.get("error"), "summary": meta["summary"],
+                      **({"signed": meta["signed"]} if meta.get("signed") else {})}, indent=2))
     return 1 if meta.get("error") else 0
+
+
+def cmd_verify(args) -> int:
+    from . import signing
+    try:
+        result = signing.verify(args.folder, expect_key=args.key)
+    except signing.SigningUnavailable as e:
+        print(f"verify: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"verify: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2) if args.json else signing.render(result), end="\n" if args.json else "")
+    return 0 if result["status"] == "intact" else 1
+
+
+def cmd_key(args) -> int:
+    from . import signing
+    try:
+        key = signing.device_key(create=False)
+    except signing.SigningUnavailable as e:
+        print(f"key: {e}", file=sys.stderr)
+        return 2
+    except signing.DeviceKeyError as e:
+        print(str(e))
+        return 1
+    pub = signing.public_hex(key)
+    print(f"device {signing.fingerprint(pub)}\npublic key {pub}\nfile {signing.key_path()}\n"
+          "This is a software key: anything that can read that file can sign as this device.")
+    return 0
 
 
 def cmd_audit(args) -> int:
@@ -469,6 +656,8 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="car-use", add_help=False)
     p.add_argument("--sim")
     p.add_argument("--device")
+    p.add_argument("--listen-only", action="store_true",
+                   help="scripts: transmit nothing on the bus; requests are refused")
     p.add_argument("--version", "-V", action="store_true")
     p.add_argument("--help", "-h", action="store_true")
     sub = p.add_subparsers(dest="cmd")
@@ -513,6 +702,11 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("can-check")
     sp.add_argument("--sim", default=argparse.SUPPRESS)
     sp.add_argument("--device", default=argparse.SUPPRESS)
+    sp.add_argument("--listen-only", action=argparse.BooleanOptionalAction, default=None,
+                    help="transmit nothing on the bus (default on for J1939; see policy)")
+    sp.add_argument("--j1939", action="store_true",
+                    help="a truck or machine: SAE J1939, 29-bit CAN at 250 kbit/s (protocol A)")
+    sp.add_argument("--protocol", help="ELM327 protocol number instead of auto search (6-9, A)")
     sp.add_argument("--seconds", type=float, default=5.0, help="how long to listen first")
     sp.add_argument("--find", help="steering,brake,indicator or all: guided steps, car parked")
     sp.add_argument("--action-seconds", type=float, default=10.0,
@@ -524,6 +718,11 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("record")
     sp.add_argument("--sim", default=argparse.SUPPRESS)
     sp.add_argument("--device", default=argparse.SUPPRESS)
+    sp.add_argument("--listen-only", action=argparse.BooleanOptionalAction, default=None,
+                    help="transmit nothing on the bus (default on for J1939; see policy)")
+    sp.add_argument("--j1939", action="store_true",
+                    help="a truck or machine: SAE J1939, 29-bit CAN at 250 kbit/s (protocol A)")
+    sp.add_argument("--protocol", help="ELM327 protocol number instead of auto search (6-9, A)")
     sp.add_argument("--pids", help="OBD signals, comma-separated (default: speed,rpm,throttle,...)")
     sp.add_argument("--can", action="store_true", help="also listen to the CAN bus")
     sp.add_argument("--can-ids", help="only these CAN ids, e.g. 025,1A0 (implies --can)")
@@ -531,6 +730,28 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--minutes", type=float)
     sp.add_argument("--out", help="folder to write (default ~/.car-use/recordings/<UTC time>)")
     sp.add_argument("--label", help="a name for this car or drive, e.g. car-3")
+    sp.add_argument("--decode", metavar="DBC|j1939",
+                    help="also write signals.csv in real units with this map (see car-use dbc list)")
+    sp.add_argument("--sign", action="store_true",
+                    help="hash-chain the files as they are written and sign a manifest "
+                         "(needs car-use[sign]); check later with car-use verify")
+    sp.add_argument("--asset", help="for --sign: an asset id for the machine, e.g. a fleet number")
+    sp = sub.add_parser("verify")
+    sp.add_argument("folder")
+    sp.add_argument("--key", help="require this signer: public key hex or device fingerprint")
+    sp.add_argument("--json", action="store_true")
+    sub.add_parser("key")
+    sp = sub.add_parser("dbc")
+    sp.add_argument("action", choices=["list", "show", "decode"])
+    sp.add_argument("target", nargs="?", help="DBC name (show) or recording folder (decode)")
+    sp.add_argument("--dbc", help="for decode: which map")
+    sp.add_argument("--json", action="store_true")
+    sp = sub.add_parser("control")
+    sp.add_argument("action", choices=["check", "enable", "disable", "demo"])
+    sp.add_argument("--sim", nargs="?", const="healthy", default=argparse.SUPPRESS,
+                    help="demo: practise on the virtual car; enable/disable: a scenario's VIN")
+    sp.add_argument("--device", default=argparse.SUPPRESS)
+    sp.add_argument("--vin", help="for enable/disable: the car's VIN, if it can't be read")
     sp = sub.add_parser("audit")
     sp.add_argument("--verify", action="store_true")
     sp.add_argument("-n", type=int, default=20)
@@ -595,6 +816,14 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_record(args)
     if args.cmd == "audit":
         return cmd_audit(args)
+    if args.cmd == "verify":
+        return cmd_verify(args)
+    if args.cmd == "key":
+        return cmd_key(args)
+    if args.cmd == "dbc":
+        return cmd_dbc(args)
+    if args.cmd == "control":
+        return cmd_control(args)
     if args.cmd == "bench":
         return cmd_bench(args)
     if args.cmd == "maker":
@@ -604,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
     if sys.stdin.isatty():
         print(USAGE)
         return 0
-    return run_script(sys.stdin.read(), _device(args))
+    return run_script(sys.stdin.read(), _device(args), listen_only=args.listen_only)
 
 
 if __name__ == "__main__":

@@ -111,8 +111,23 @@ def enabled_tiers(vin: str) -> set[str]:
     return {"T0"} | tiers
 
 
+def listen_only_default(protocol: str | None = None) -> bool:
+    """Whether a raw CAN session (can-check, record of the CAN bus) is listen-only.
+
+    `[can] listen_only = true|false` in policy.toml decides for every session.
+    Unset, J1939 sessions (protocol A: trucks and machines) are listen-only and
+    car sessions are not, so can-check on a car can still search the protocol
+    and read the VIN."""
+    can = load_policy().get("can", {})
+    if "listen_only" in can:
+        return bool(can["listen_only"])
+    return (protocol or "").strip().upper() == "A"
+
+
 def _write_policy(pol: dict) -> None:
     lines = []
+    if "listen_only" in pol.get("can", {}):
+        lines += ["[can]", f"listen_only = {'true' if pol['can']['listen_only'] else 'false'}", ""]
     for vin, conf in sorted(pol.get("vehicles", {}).items()):
         tiers = ", ".join(f'"{t}"' for t in sorted(conf.get("tiers", [])))
         lines += [f'[vehicles."{vin}"]', f"tiers = [{tiers}]", ""]
@@ -136,9 +151,24 @@ def ask_human(question: str, expect: str) -> bool:
     return answer == expect
 
 
-def set_tier(vin: str, tier: str, enable: bool) -> str:
+T4_WARNING = """T4 lets car-use send steering, gas and brake commands to this car through
+opendbc and a comma panda. It is off by default for a reason:
+
+  - Commands only reach the car while YOU have engaged its own cruise control,
+    and braking, pressing the gas or a firm hand on the wheel stops them.
+  - The panda's firmware caps steering torque; car-use caps gas at a speed
+    you set (control_max_kph, default 40 km/h) and lets go if commands stop.
+  - None of that makes it safe on its own. You are the driver the whole time.
+    Use it only where it is legal, ideally on closed ground first.
+  - Modifying how a car steers or brakes may void its warranty or insurance."""
+
+
+def set_tier(vin: str, tier: str, enable: bool, ask=None) -> str:
+    """Turn a tier on or off for one vehicle. Turning one on needs a person at a
+    terminal; T4 (motion control) also needs the acknowledgement typed out."""
+    ask = ask or ask_human
     tier = Tier(tier.upper()).value
-    if tier in ("T3", "T4"):
+    if tier == "T3":
         if enable:
             Audit().append("deny", vin=vin, intent="policy.enable", tier=tier,
                            reason="tier unavailable in this version of car-use")
@@ -150,10 +180,18 @@ def set_tier(vin: str, tier: str, enable: bool) -> str:
                            "at an interactive terminal")
             return ("Refusing: enabling a tier must be done by a person at an interactive "
                     "terminal, not by an agent or a script.")
-        if not ask_human(f"Enable {tier} for vehicle {vin}?", vin[-6:]):
+        if not ask(f"Enable {tier} for vehicle {vin}?", vin[-6:]):
             Audit().append("deny", vin=vin, intent="policy.enable", tier=tier,
                            reason="owner did not confirm")
             return "Not confirmed. Nothing changed."
+        if tier == "T4":
+            from ..control.session import ACKNOWLEDGEMENT
+            if not ask(T4_WARNING + "\n\nTo turn on motion control, type this sentence exactly:\n"
+                       + ACKNOWLEDGEMENT, ACKNOWLEDGEMENT):
+                Audit().append("deny", vin=vin, intent="policy.enable", tier=tier,
+                               reason="acknowledgement not typed")
+                return "The acknowledgement didn't match. Motion control stays off."
+            Audit().append("acknowledge", vin=vin, tier=tier, text=ACKNOWLEDGEMENT)
     pol = load_policy()
     veh = pol.setdefault("vehicles", {}).setdefault(vin, {"tiers": []})
     tiers = set(veh.get("tiers", []))
@@ -162,6 +200,30 @@ def set_tier(vin: str, tier: str, enable: bool) -> str:
     _write_policy(pol)
     Audit().append("policy", vin=vin, tier=tier, enabled=enable, by="human" if enable else "any")
     return f"{tier} {'enabled' if enable else 'disabled'} for {vin}."
+
+
+def acknowledged(vin: str) -> bool:
+    """True if the audit log (intact) holds a typed T4 acknowledgement for this
+    VIN after the last time T4 was turned off. A policy.toml edited by hand,
+    without the prompts, has none."""
+    ok, _ = Audit().verify()
+    if not ok:
+        return False
+    path = Audit().path
+    if not path.exists():
+        return False
+    acked = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        e = json.loads(line)
+        if e.get("vin") != vin or e.get("tier") != "T4":
+            continue
+        if e["kind"] == "acknowledge":
+            acked = True
+        elif e["kind"] == "policy" and e.get("enabled") is False:
+            acked = False
+    return acked
 
 
 class Kernel:
@@ -211,3 +273,16 @@ class Kernel:
 
     def record(self, kind: str, **fields) -> str:
         return self.audit.append(kind, **fields)
+
+    def session(self, intent: str, vehicle) -> str:
+        """Log which mode a CAN session used: listen-only (nothing transmitted,
+        with what the adapter confirmed) or OBD requests (read-only)."""
+        lo = getattr(vehicle, "listen_only", None)
+        info = vehicle.elm.info
+        return self.audit.append(
+            "session", intent=intent, vin=vehicle.vin or "unknown",
+            mode="listen-only" if lo else "obd-requests",
+            adapter_silent=(lo or {}).get("adapter_silent"),
+            adapter_commands=(lo or {}).get("adapter_commands"),
+            protocol=info.protocol_number, adapter=info.identity,
+            simulated=getattr(vehicle, "scenario", None) is not None)
